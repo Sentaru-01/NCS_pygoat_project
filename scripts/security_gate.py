@@ -3,7 +3,7 @@
 
 Reads Bandit, pip-audit and Trivy JSON reports (format auto-detected),
 counts findings by severity and compares with configurable maxima.
-Intended as the blocking step in CI after DefectDojo upload.
+Use as the CI check before publishing the scanned image.
 
 Examples:
   python scripts/security_gate.py reports/bandit-app.json reports/pip-audit-app.json
@@ -93,7 +93,7 @@ def main(argv=None) -> int:
                 for s in SEVERITIES if limits[s] >= 0 and totals.get(s, 0) > limits[s]]
     print("TOTAL: " + ", ".join(f"{s}={totals.get(s, 0)}" for s in SEVERITIES))
     if failures:
-        print("SECURITY GATE FAILED (build/deploy blocked):")
+        print("SECURITY GATE FAILED (publication blocked):")
         for failure in failures:
             print(f"  - {failure}")
         return 1
