@@ -1,0 +1,14 @@
+services:
+  vulnerable-app:
+    build: .
+    image: pygoat-devsecops:local
+    container_name: pygoat-vulnerable-app
+    ports:
+      - "5000:5000"
+    # Intentionally vulnerable training app: isolated network, no DB credentials.
+    networks:
+      - training-net
+
+networks:
+  training-net:
+    driver: bridge

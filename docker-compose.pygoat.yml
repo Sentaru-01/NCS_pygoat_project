@@ -1,0 +1,19 @@
+# Upstream PyGoat app only (demo VM, separate Compose project/network).
+# Prerequisite: python scripts/clone_pygoat.py  (pinned SHA into target/pygoat)
+# The app container gets NO DefectDojo credentials and NO Docker socket;
+# the port is published on loopback only (use SSH tunnel / VM browser).
+services:
+  pygoat:
+    build:
+      context: ./target/pygoat
+    image: pygoat-upstream:pinned
+    container_name: pygoat-upstream-demo
+    ports:
+      - "127.0.0.1:${PYGOAT_PORT:-8000}:8000"
+    networks:
+      - pygoat-net
+    read_only: false
+
+networks:
+  pygoat-net:
+    driver: bridge

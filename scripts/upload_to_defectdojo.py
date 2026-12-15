@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Upload scanner reports to DefectDojo via REST API v2.
+
+Flow per teammate demo plan (docs/DEMO_TESTS.md):
+  * First valid report of a scanner in an engagement -> POST /api/v2/import-scan/,
+    the returned Test id is stored in a state file (reports/dojo-tests.json).
+  * Later reports of the same scanner -> POST /api/v2/reimport-scan/ with
+    test=<stored id> and close_old_findings=true, so disappeared findings are
+    closed inside the SAME Test (verified locally, docs/LIFECYCLE.md §5).
+Pass --test-ids "Bandit Scan=1,pip-audit Scan=2" to override the state file,
+or --no-reimport to always create new Tests via import-scan.
+
+Config (env): DEFECTDOJO_URL (or DOJO_URL), DEFECTDOJO_API_KEY (or DOJO_API_TOKEN),
+DEFECTDOJO_PRODUCT_NAME (default "PyGoat"), DEFECTDOJO_PRODUCT_TYPE_NAME,
+DEFECTDOJO_ENGAGEMENT_NAME (default "demo"). Stdlib only.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+SCAN_TYPE_BY_HINT = {
+    "bandit": "Bandit Scan",
+    "pip-audit": "pip-audit Scan",
+    "pip_audit": "pip-audit Scan",
+    "trivy": "Trivy Scan",
+}
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_STATE = ROOT / "reports" / "dojo-tests.json"
+
+
+def guess_scan_type(path: Path) -> str:
+    name = path.name.lower()
+    for hint, scan_type in SCAN_TYPE_BY_HINT.items():
+        if hint in name:
+            return scan_type
+    raise ValueError(f"cannot guess scan_type for {path.name}; pass --scan-type")
+
+
+def build_multipart(fields: dict[str, str], file_field: str, file_path: Path) -> tuple[bytes, str]:
+    boundary = f"----PyGoatGate{uuid.uuid4().hex}"
+    body = bytearray()
+    for key, value in fields.items():
+        body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n".encode()
+    mime = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; "
+             f"filename=\"{file_path.name}\"\r\nContent-Type: {mime}\r\n\r\n").encode()
+    body += file_path.read_bytes() + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
+def parse_test_ids(text: str) -> dict[str, int]:
+    """Parse `--test-ids "Bandit Scan=1,pip-audit Scan=2"` into a mapping."""
+    result = {}
+    for pair in text.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        scan_type, sep, value = pair.partition("=")
+        if not sep:
+            raise ValueError(f"bad --test-ids entry: {pair!r} (expected 'Scan=ID')")
+        result[scan_type.strip()] = int(value)
+    return result
+
+
+def extract_test_id(payload: dict) -> int | None:
+    """Import/reimport responses embed the Test; find its id defensively."""
+    for key in ("id", "test", "test_id"):
+        value = payload.get(key)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, dict) and isinstance(value.get("id"), int):
+            return value["id"]
+    return None
+
+
+def load_state(path: Path) -> dict:
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            return {}
+        # Migrate pre-scope keys "product|engagement|scan_type" -> "...|app|scan_type".
+        migrated = {}
+        for key, value in raw.items():
+            parts = key.split("|")
+            migrated["|".join(parts[:2] + ["app"] + parts[2:]) if len(parts) == 3 else key] = value
+        return migrated
+    return {}
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def state_key(product: str, engagement: str, scan_type: str, scope: str = "app") -> str:
+    # Scope matters: Bandit-on-app and Bandit-on-PyGoat are different analyses
+    # and must keep separate permanent Tests in the same engagement.
+    return f"{product}|{engagement}|{scope}|{scan_type}"
+
+
+def scope_from_report(path: Path) -> str:
+    return "pygoat" if "pygoat" in path.name.lower() else "app"
+
+
+def upload(base_url: str, api_key: str, report: Path, scan_type: str,
+           product_name: str, engagement_name: str, test_id: int | None = None,
+           dry_run: bool = False) -> tuple[int, int | None]:
+    """Returns (exit_code, test_id_from_response). test_id set => reimport-scan."""
+    if test_id:
+        url = base_url.rstrip("/") + "/api/v2/reimport-scan/"
+        fields = {"scan_type": scan_type, "test": str(test_id),
+                  "close_old_findings": "true", "verified": "true"}
+    else:
+        url = base_url.rstrip("/") + "/api/v2/import-scan/"
+        fields = {
+            "scan_type": scan_type,
+            "product_name": product_name,
+            # Required when the product does not exist yet (else HTTP 400).
+            "product_type_name": os.environ.get("DEFECTDOJO_PRODUCT_TYPE_NAME", "Security Scans"),
+            "engagement_name": engagement_name,
+            "auto_create_context": "true",
+            "do_not_reimport": "false",
+            "close_old_findings": "true",
+            "verified": "true",
+        }
+    mode = "reimport-scan" if test_id else "import-scan"
+    if dry_run:
+        print(f"[dry-run] POST {url} ({mode}) scan_type={scan_type!r} file={report} "
+              f"product={product_name!r} engagement={engagement_name!r} test={test_id}")
+        return 0, test_id
+    body, content_type = build_multipart(fields, "file", report)
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Authorization": f"Token {api_key}",
+        "Content-Type": content_type,
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:  # noqa: S310 - operator-supplied URL
+            payload_text = resp.read().decode("utf-8", "replace")
+            found_id = None
+            try:
+                found_id = extract_test_id(json.loads(payload_text))
+            except ValueError:
+                pass
+            print(f"OK {report.name} -> {scan_type} ({mode}): HTTP {resp.status} test_id={found_id or test_id}")
+            return 0, found_id or test_id
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        print(f"FAILED {report.name} -> {scan_type} ({mode}): HTTP {exc.code} {detail}", file=sys.stderr)
+        return 1, None
+    except Exception as exc:  # unreachable API etc.: findings state must stay untouched
+        print(f"FAILED {report.name} -> {scan_type} ({mode}): {exc}", file=sys.stderr)
+        return 1, None
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("reports", nargs="+")
+    p.add_argument("--scan-type", help="Override scan_type (single report only)")
+    p.add_argument("--product-name", default=os.environ.get("DEFECTDOJO_PRODUCT_NAME") or os.environ.get("DOJO_PRODUCT_NAME", "PyGoat"))
+    p.add_argument("--engagement-name", default=os.environ.get("DEFECTDOJO_ENGAGEMENT_NAME", "demo"))
+    p.add_argument("--url", default=os.environ.get("DEFECTDOJO_URL") or os.environ.get("DOJO_URL", "http://localhost:8080"))
+    p.add_argument("--api-key", default=os.environ.get("DEFECTDOJO_API_KEY") or os.environ.get("DOJO_API_TOKEN", ""))
+    p.add_argument("--test-ids", help='Known Test ids, e.g. "Bandit Scan=1,pip-audit Scan=2" (forces reimport)')
+    p.add_argument("--state-file", default=str(DEFAULT_STATE), help="JSON file storing scan_type -> Test id (default: reports/dojo-tests.json)")
+    p.add_argument("--no-reimport", action="store_true", help="Always import-scan (new Test per upload)")
+    p.add_argument("--dry-run", action="store_true")
+    args = p.parse_args(argv)
+
+    if not args.dry_run and not args.api_key:
+        print("ERROR: DOJO_API_TOKEN / DEFECTDOJO_API_KEY is not set (see .env.example)", file=sys.stderr)
+        return 2
+    try:
+        explicit_ids = parse_test_ids(args.test_ids) if args.test_ids else {}
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    state_path = Path(args.state_file)
+    state = load_state(state_path)
+    exit_code = 0
+    for name in args.reports:
+        path = Path(name)
+        if not path.is_file():
+            print(f"ERROR: report not found: {path}", file=sys.stderr)
+            exit_code = 1
+            continue
+        try:
+            scan_type = args.scan_type or guess_scan_type(path)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            exit_code = 1
+            continue
+        scope = scope_from_report(path)
+        skey = state_key(args.product_name, args.engagement_name, scan_type, scope)
+        known = explicit_ids.get(scan_type) or state.get(skey)
+        test_id = None if args.no_reimport else known
+        rc, found_id = upload(args.url, args.api_key, path, scan_type,
+                              args.product_name, args.engagement_name, test_id, args.dry_run)
+        if rc != 0:
+            exit_code = 1
+            continue
+        if found_id and not args.dry_run:
+            state[skey] = found_id
+            save_state(state_path, state)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

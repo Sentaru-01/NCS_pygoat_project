@@ -1,0 +1,146 @@
+name: DevSecOps security pipeline
+
+# PR/push-to-main: scans + gate only, NO secrets, NO DefectDojo import.
+# Push to the trusted `demo` branch (or manual dispatch from it): same scans,
+# then import/reimport into the demo VM's DefectDojo (GitHub Environment
+# "demo" holds DOJO_API_TOKEN), then a gated publish job by image digest.
+# Tool versions and third-party Actions are pinned (SHA) for reproducibility.
+on:
+  pull_request:
+    paths: ["app/**", "examples/**", "scripts/**", "tests/**", "Dockerfile", "docker-compose*.yml", ".github/workflows/security.yml"]
+  push:
+    branches: [main, demo]
+    paths: ["app/**", "examples/**", "scripts/**", "tests/**", "Dockerfile", "docker-compose*.yml", ".github/workflows/security.yml"]
+  workflow_dispatch:
+    inputs:
+      import_to_defectdojo:
+        description: "Also import/reimport reports into DefectDojo (trusted contexts only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # Team gate policy (docs/ARCHITECTURE.md): block CRITICAL/HIGH everywhere;
+  # pip-audit findings count as HIGH, so ANY advisory blocks. MEDIUM/LOW tracked, not blocking.
+  GATE_MAX_CRITICAL: "0"
+  GATE_MAX_HIGH: "0"
+  GATE_MAX_MEDIUM: "-1"
+  BANDIT_VERSION: "1.9.4"
+  PIP_AUDIT_VERSION: "2.10.1"
+  TRIVY_VERSION: "0.77.0"
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    outputs:
+      app_image_id: ${{ steps.build-app.outputs.image_id }}
+      pygoat_image_id: ${{ steps.build-pygoat.outputs.image_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned scanners
+        run: pip install "bandit==$BANDIT_VERSION" "pip-audit==$PIP_AUDIT_VERSION"
+
+      - name: Stamp tool versions into reports dir
+        run: |
+          { python -m bandit --version; python -m pip_audit --version; docker run --rm aquasec/trivy:$TRIVY_VERSION --version; } \
+            > reports/tool-versions.txt || true
+
+      - name: Clone upstream OWASP PyGoat (pinned SHA)
+        run: python scripts/clone_pygoat.py
+
+      - name: Run Bandit + pip-audit (app and PyGoat)
+        run: python scripts/run_scans.py --include-pygoat
+
+      - name: Unit tests (gate / upload / reimport helpers)
+        run: python -m unittest discover -s tests -v
+
+      - name: Build app image
+        id: build-app
+        run: |
+          docker build -t pygoat-devsecops:${{ github.sha }} .
+          echo "image_id=$(docker image inspect --format '{{.Id}}' pygoat-devsecops:${{ github.sha }})" >> "$GITHUB_OUTPUT"
+
+      - name: Build upstream PyGoat image
+        id: build-pygoat
+        run: |
+          docker build -t pygoat-upstream:${{ github.sha }} target/pygoat
+          echo "image_id=$(docker image inspect --format '{{.Id}}' pygoat-upstream:${{ github.sha }})" >> "$GITHUB_OUTPUT"
+
+      - name: Trivy scan both images (JSON reports; exit 0 = reports are the product)
+        run: |
+          for spec in "pygoat-devsecops:${{ github.sha }} trivy-image.json" \
+                      "pygoat-upstream:${{ github.sha }} trivy-pygoat-image.json"; do
+            set -- $spec
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$PWD/reports:/reports" aquasec/trivy:$TRIVY_VERSION image \
+              --format json --output "/reports/$2" "$1" || true
+          done
+
+      - name: Upload reports as artifacts (also on red gate / failures)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-reports-${{ github.sha }}
+          path: |
+            reports/*.json
+            reports/tool-versions.txt
+          if-no-files-found: warn
+
+      # Trusted context only: push to `demo`, or manual dispatch with the input.
+      # PRs (incl. forks) never reach this step and never see the token.
+      - name: Import/reimport reports into DefectDojo (trusted demo branch)
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/demo') ||
+          (github.event_name == 'workflow_dispatch' && inputs.import_to_defectdojo)
+        env:
+          DOJO_URL: ${{ vars.DOJO_URL }}
+          DOJO_API_TOKEN: ${{ secrets.DOJO_API_TOKEN }}
+          DEFECTDOJO_PRODUCT_NAME: PyGoat
+          DEFECTDOJO_ENGAGEMENT_NAME: demo
+          # Permanent Test ids on the demo VM (vars in the "demo" environment).
+          # Empty on first run -> import-scan creates Tests; then set these vars
+          # from reports/dojo-tests.json so later runs reimport into the same Tests.
+          IDS_APP: ${{ vars.DOJO_TEST_IDS_APP }}
+          IDS_PYGOAT: ${{ vars.DOJO_TEST_IDS_PYGOAT }}
+        run: |
+          test -n "$DOJO_URL" && test -n "$DOJO_API_TOKEN" || { echo "::warning::DOJO_URL/DOJO_API_TOKEN not configured - skipping import"; exit 0; }
+          ids_app=(); [ -n "$IDS_APP" ] && ids_app=(--test-ids "$IDS_APP")
+          ids_pygoat=(); [ -n "$IDS_PYGOAT" ] && ids_pygoat=(--test-ids "$IDS_PYGOAT")
+          python scripts/upload_to_defectdojo.py \
+            reports/bandit-app.json reports/pip-audit-app.json reports/trivy-image.json \
+            --engagement-name demo-app "${ids_app[@]}"
+          python scripts/upload_to_defectdojo.py \
+            reports/bandit-pygoat.json reports/pip-audit-pygoat.json reports/trivy-pygoat-image.json "${ids_pygoat[@]}"
+
+      - name: Security gate (blocks publish)
+        run: |
+          python scripts/security_gate.py \
+            reports/bandit-app.json reports/pip-audit-app.json reports/trivy-image.json \
+            --max-critical "$GATE_MAX_CRITICAL" \
+            --max-high "$GATE_MAX_HIGH" \
+            --max-medium "$GATE_MAX_MEDIUM" \
+            --pip-severity HIGH
+
+  publish:
+    # Runs only after a green scan+gate, only from the trusted demo branch,
+    # and only in the "demo" GitHub Environment (holds registry credentials).
+    needs: scan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/demo'
+    runs-on: ubuntu-latest
+    environment: demo
+    steps:
+      - name: Publish by digest
+        env:
+          APP_IMAGE_ID: ${{ needs.scan.outputs.app_image_id }}
+          PYGOAT_IMAGE_ID: ${{ needs.scan.outputs.pygoat_image_id }}
+        run: |
+          echo "Gate passed. App image: $APP_IMAGE_ID"
+          echo "Gate passed. PyGoat image: $PYGOAT_IMAGE_ID"
+          echo "Push these digests to the registry with the demo-environment credentials here."

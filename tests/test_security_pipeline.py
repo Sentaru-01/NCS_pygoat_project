@@ -1,0 +1,92 @@
+"""Unit tests for the security gate and DefectDojo upload helpers (stdlib only)."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import security_gate  # noqa: E402
+import upload_to_defectdojo  # noqa: E402
+
+
+def write_report(tmp: Path, name: str, data) -> Path:
+    path = tmp / name
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+BANDIT_ONE_HIGH = {"generated_at": "2026-01-01T00:00:00Z",
+                   "results": [{"issue_severity": "HIGH"}, {"issue_severity": "LOW"}]}
+PIP_AUDIT_ONE = {"dependencies": [{"name": "requests", "version": "2.25.1",
+                                   "vulns": [{"id": "GHSA-xxxx"}]}]}
+TRIVY_CRITICAL = {"Results": [{"Vulnerabilities": [{"Severity": "CRITICAL"}]}]}
+
+
+class SecurityGateTest(unittest.TestCase):
+    def test_counts_each_format(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self.assertEqual(security_gate.count_report(write_report(tmp, "bandit-x.json", BANDIT_ONE_HIGH), "MEDIUM")["HIGH"], 1)
+            self.assertEqual(security_gate.count_report(write_report(tmp, "pip-audit-x.json", PIP_AUDIT_ONE), "HIGH")["HIGH"], 1)
+            self.assertEqual(security_gate.count_report(write_report(tmp, "trivy-x.json", TRIVY_CRITICAL), "MEDIUM")["CRITICAL"], 1)
+
+    def test_gate_fails_above_threshold_and_passes_below(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            bad = write_report(tmp, "bandit-bad.json", BANDIT_ONE_HIGH)
+            clean = write_report(tmp, "bandit-clean.json", {"generated_at": "t", "results": []})
+            self.assertEqual(security_gate.main([str(bad), "--max-high", "0"]), 1)
+            self.assertEqual(security_gate.main([str(clean), "--max-high", "0"]), 0)
+
+    def test_gate_errors_on_missing_report(self):
+        self.assertEqual(security_gate.main(["/nonexistent/report.json"]), 2)
+
+
+class UploadHelpersTest(unittest.TestCase):
+    def test_scan_type_guessing_matches_defectdojo_parsers(self):
+        self.assertEqual(upload_to_defectdojo.guess_scan_type(Path("bandit-app.json")), "Bandit Scan")
+        self.assertEqual(upload_to_defectdojo.guess_scan_type(Path("pip-audit-app.json")), "pip-audit Scan")
+        self.assertEqual(upload_to_defectdojo.guess_scan_type(Path("trivy-image.json")), "Trivy Scan")
+        with self.assertRaises(ValueError):
+            upload_to_defectdojo.guess_scan_type(Path("unknown.json"))
+
+    def test_dry_run_does_not_need_network_or_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            report = write_report(Path(d), "bandit-app.json", BANDIT_ONE_HIGH)
+            rc = upload_to_defectdojo.main([str(report), "--dry-run"])
+            self.assertEqual(rc, 0)
+
+    def test_parse_test_ids_and_extract_test_id(self):
+        self.assertEqual(upload_to_defectdojo.parse_test_ids("Bandit Scan=1, pip-audit Scan=2"),
+                         {"Bandit Scan": 1, "pip-audit Scan": 2})
+        with self.assertRaises(ValueError):
+            upload_to_defectdojo.parse_test_ids("Bandit Scan")
+        self.assertEqual(upload_to_defectdojo.extract_test_id({"id": 7}), 7)
+        self.assertEqual(upload_to_defectdojo.extract_test_id({"test": {"id": 9}}), 9)
+        self.assertIsNone(upload_to_defectdojo.extract_test_id({"engagement_name": "demo"}))
+
+    def test_reimport_dry_run_uses_known_test_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            report = write_report(Path(d), "bandit-app.json", BANDIT_ONE_HIGH)
+            rc = upload_to_defectdojo.main([str(report), "--dry-run", "--test-ids", "Bandit Scan=42",
+                                            "--url", "http://dojo.local"])
+            self.assertEqual(rc, 0)
+            rc, test_id = upload_to_defectdojo.upload("http://dojo.local", "k", report,
+                                                      "Bandit Scan", "PyGoat", "demo", test_id=42, dry_run=True)
+            self.assertEqual((rc, test_id), (0, 42))
+
+    def test_state_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            state_file = Path(d) / "dojo-tests.json"
+            key = upload_to_defectdojo.state_key("PyGoat", "demo", "Bandit Scan")
+            self.assertNotEqual(key, upload_to_defectdojo.state_key("PyGoat", "demo", "Bandit Scan", "pygoat"))
+            self.assertEqual(upload_to_defectdojo.scope_from_report(Path("bandit-pygoat.json")), "pygoat")
+            self.assertEqual(upload_to_defectdojo.scope_from_report(Path("bandit-app.json")), "app")
+            upload_to_defectdojo.save_state(state_file, {key: 3})
+            self.assertEqual(upload_to_defectdojo.load_state(state_file)[key], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
