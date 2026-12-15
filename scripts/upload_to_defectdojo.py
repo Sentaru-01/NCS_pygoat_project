@@ -123,7 +123,7 @@ def upload(base_url: str, api_key: str, report: Path, scan_type: str,
     if test_id:
         url = base_url.rstrip("/") + "/api/v2/reimport-scan/"
         fields = {"scan_type": scan_type, "test": str(test_id),
-                  "close_old_findings": "true", "verified": "true"}
+                  "close_old_findings": "true"}
     else:
         mode = "reimport-scan" if track_by_name else "import-scan"
         url = base_url.rstrip("/") + f"/api/v2/{mode}/"
@@ -135,7 +135,6 @@ def upload(base_url: str, api_key: str, report: Path, scan_type: str,
             "engagement_name": engagement_name,
             "auto_create_context": "true",
             "close_old_findings": str(track_by_name).lower(),
-            "verified": "true",
         }
         if track_by_name:
             fields["test_title"] = f"{scope_from_report(report)} - {scan_type}"

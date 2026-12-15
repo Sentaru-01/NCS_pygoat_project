@@ -20,7 +20,7 @@ env:
   GATE_MAX_MEDIUM: "-1"
   BANDIT_VERSION: "1.9.4"
   PIP_AUDIT_VERSION: "2.10.1"
-  TRIVY_VERSION: "0.77.0"
+  TRIVY_IMAGE: "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
 
 jobs:
   scan:
@@ -45,7 +45,7 @@ jobs:
           mkdir -p reports
           python -m bandit --version > reports/tool-versions.txt
           python -m pip_audit --version >> reports/tool-versions.txt
-          docker run --rm "aquasec/trivy:$TRIVY_VERSION" --version >> reports/tool-versions.txt
+          docker run --rm "$TRIVY_IMAGE" --version >> reports/tool-versions.txt
 
       - name: Unit tests
         run: python -m unittest discover -s tests -v
@@ -70,14 +70,17 @@ jobs:
 
       - name: Scan the saved images with Trivy
         run: |
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
           for target in app pygoat; do
             output=trivy-image.json
             if [ "$target" = pygoat ]; then
               output=trivy-pygoat-image.json
             fi
-            docker run --rm -v "$PWD/reports:/reports" "aquasec/trivy:$TRIVY_VERSION" image \
+            docker run --rm -v "$PWD/reports:/reports" \
+              -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image \
               --scanners vuln --input "/reports/$target-image.tar" --format json --output "/reports/$output"
           done
+          cat "$RUNNER_TEMP/trivy-cache/db/metadata.json" >> reports/tool-versions.txt
 
       - name: Validate the six scan reports
         run: |

@@ -23,6 +23,7 @@ from security_gate import count_report
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORTS = ROOT / "reports"
+TRIVY_IMAGE = "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
 
 
 def run(cmd: list[str], label: str, out: Path, allowed: tuple[int, ...]) -> None:
@@ -58,7 +59,7 @@ def trivy_image(image: str, out: Path) -> None:
             archive = Path(tmp) / "image.tar"
             subprocess.run(["docker", "save", "-o", str(archive), image], cwd=ROOT, check=True)
             run(["docker", "run", "--rm", "-v", f"{REPORTS}:/reports",
-                 "aquasec/trivy:0.77.0", "image", "--scanners", "vuln", "--format", "json",
+                 TRIVY_IMAGE, "image", "--scanners", "vuln", "--format", "json",
                  "--input", f"/reports/{archive.parent.name}/{archive.name}",
                  "--output", f"/reports/{out.name}"], "Trivy (docker)", out, (0,))
     else:
