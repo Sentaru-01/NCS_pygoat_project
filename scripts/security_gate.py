@@ -21,18 +21,29 @@ SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 
 
 def count_bandit(data: dict) -> Counter:
-    return Counter((r.get("issue_severity") or "MEDIUM").upper() for r in data.get("results", []))
+    if data.get("errors"):
+        raise ValueError("Bandit reported scan errors")
+    if not isinstance(data["results"], list):
+        raise ValueError("Invalid Bandit results")
+    return Counter(r["issue_severity"].upper() for r in data["results"])
 
 
 def count_pip_audit(data, pip_severity: str) -> Counter:
-    deps = data.get("dependencies", []) if isinstance(data, dict) else data
-    n = sum(len(d.get("vulns") or []) for d in deps)
+    deps = data["dependencies"] if isinstance(data, dict) else data
+    if not isinstance(deps, list) or not deps:
+        raise ValueError("pip-audit did not return any audited dependencies")
+    if any(d.get("skip_reason") or not isinstance(d.get("vulns"), list) for d in deps):
+        raise ValueError("pip-audit skipped dependencies or returned incomplete results")
+    n = sum(len(d["vulns"]) for d in deps)
     return Counter({pip_severity.upper(): n}) if n else Counter()
 
 
 def count_trivy(data: dict) -> Counter:
     counts: Counter = Counter()
-    for result in data.get("Results") or []:
+    results = data["Results"]
+    if not isinstance(results, list) or not results:
+        raise ValueError("Trivy did not return any scanned image targets")
+    for result in results:
         for vuln in result.get("Vulnerabilities") or []:
             counts[(vuln.get("Severity") or "MEDIUM").upper()] += 1
     return counts
@@ -56,7 +67,8 @@ def main(argv=None) -> int:
     p.add_argument("--max-high", type=int, default=0)
     p.add_argument("--max-medium", type=int, default=-1, help="-1 = unlimited (team policy: MEDIUM does not block; see docs/ARCHITECTURE.md)")
     p.add_argument("--max-low", type=int, default=-1, help="-1 = unlimited")
-    p.add_argument("--pip-severity", default="MEDIUM",
+    p.add_argument("--validate-only", action="store_true", help="Check report completeness without applying thresholds")
+    p.add_argument("--pip-severity", choices=SEVERITIES, default="MEDIUM",
                    help="Severity assumed for pip-audit findings (DefectDojo parser uses Medium; "
                         "pip-audit itself reports no severity). Use HIGH to gate harder on SCA.")
     args = p.parse_args(argv)
@@ -71,6 +83,9 @@ def main(argv=None) -> int:
             return 2
         totals.update(counts)
         print(f"{path.name}: " + ", ".join(f"{s}={counts.get(s, 0)}" for s in SEVERITIES))
+
+    if args.validate_only:
+        return 0
 
     limits = {"CRITICAL": args.max_critical, "HIGH": args.max_high,
               "MEDIUM": args.max_medium, "LOW": args.max_low}

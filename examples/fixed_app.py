@@ -19,6 +19,11 @@ app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ["SECRET_KEY"]  # from environment, not source
 
 
+@app.route("/healthz")
+def healthz():
+    return "ok"
+
+
 def get_user(uid: str):
     cur = sqlite3.connect("app.db").cursor()
     cur.execute("SELECT * FROM users WHERE id = ?", (uid,))  # parameterized

@@ -22,6 +22,11 @@ app.config["SECRET_KEY"] = "devsecops-training-secret-do-not-use-in-prod"
 ADMIN_PASSWORD = "admin12345"
 
 
+@app.route("/healthz")
+def healthz():
+    return "ok"
+
+
 def get_db():
     return sqlite3.connect("app.db")
 

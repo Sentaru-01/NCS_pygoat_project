@@ -3,10 +3,12 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+import run_scans  # noqa: E402
 import security_gate  # noqa: E402
 import upload_to_defectdojo  # noqa: E402
 
@@ -44,6 +46,28 @@ class SecurityGateTest(unittest.TestCase):
         self.assertEqual(security_gate.main(["/nonexistent/report.json"]), 2)
 
 
+    def test_incomplete_reports_fail_validation(self):
+        cases = {
+            "bandit.json": {"generated_at": "t", "results": [], "errors": [{"reason": "parse error"}]},
+            "pip-audit.json": {"dependencies": [{"skip_reason": "not audited"}]},
+            "trivy.json": {"Results": None},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            for name, data in cases.items():
+                with self.subTest(name=name):
+                    report = write_report(Path(d), name, data)
+                    self.assertEqual(security_gate.main([str(report), "--validate-only"]), 2)
+
+    def test_scanner_error_discards_stale_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            report = write_report(Path(d), "bandit-app.json", BANDIT_ONE_HIGH)
+            with patch.object(run_scans.subprocess, "run") as process:
+                process.return_value.returncode = 2
+                with self.assertRaises(RuntimeError):
+                    run_scans.run(["bandit"], "Bandit", report, (0, 1))
+            self.assertFalse(report.exists())
+
+
 class UploadHelpersTest(unittest.TestCase):
     def test_scan_type_guessing_matches_defectdojo_parsers(self):
         self.assertEqual(upload_to_defectdojo.guess_scan_type(Path("bandit-app.json")), "Bandit Scan")
@@ -76,6 +100,32 @@ class UploadHelpersTest(unittest.TestCase):
             rc, test_id = upload_to_defectdojo.upload("http://dojo.local", "k", report,
                                                       "Bandit Scan", "PyGoat", "demo", test_id=42, dry_run=True)
             self.assertEqual((rc, test_id), (0, 42))
+
+    def test_batch_is_validated_before_posting(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            bandit = write_report(folder, "bandit-app.json", BANDIT_ONE_HIGH)
+            invalid = write_report(folder, "trivy-image.json", {"Results": None})
+            with patch.object(upload_to_defectdojo, "upload") as post:
+                rc = upload_to_defectdojo.main([str(bandit), str(invalid), "--api-key", "test-token"])
+            self.assertEqual(rc, 1)
+            post.assert_not_called()
+
+    def test_track_by_name_uses_reimport_endpoint(self):
+        with tempfile.TemporaryDirectory() as d:
+            bandit = write_report(Path(d), "bandit-app.json", BANDIT_ONE_HIGH)
+            with patch.object(upload_to_defectdojo, "build_multipart", return_value=(b"report", "application/test")) as build:
+                with patch.object(upload_to_defectdojo.urllib.request, "urlopen") as post:
+                    post.return_value.__enter__.return_value.read.return_value = b'{"test": 17}'
+                    rc, test_id = upload_to_defectdojo.upload(
+                        "http://localhost:8080", "test-token", bandit, "Bandit Scan",
+                        "PyGoat", "demo-app", track_by_name=True,
+                    )
+            self.assertEqual((rc, test_id), (0, 17))
+            self.assertTrue(post.call_args.args[0].full_url.endswith("/api/v2/reimport-scan/"))
+            fields = build.call_args.args[0]
+            self.assertEqual(fields["test_title"], "app - Bandit Scan")
+            self.assertEqual(fields["close_old_findings"], "true")
 
     def test_state_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:

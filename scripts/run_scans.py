@@ -16,39 +16,54 @@ import argparse
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+from security_gate import count_report
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORTS = ROOT / "reports"
 
 
-def run(cmd: list[str], label: str) -> None:
+def run(cmd: list[str], label: str, out: Path, allowed: tuple[int, ...]) -> None:
     print(f"\n=== {label} ===\n$ {' '.join(cmd)}")
-    rc = subprocess.run(cmd, cwd=ROOT).returncode
-    print(f"[{label}] exit={rc} (1 = findings, expected for the vulnerable target)")
+    out.unlink(missing_ok=True)
+    try:
+        rc = subprocess.run(cmd, cwd=ROOT).returncode
+        if rc not in allowed or not out.is_file() or not out.stat().st_size:
+            raise RuntimeError(f"{label}: scanner exit={rc} or no fresh report at {out}")
+        count_report(out, "MEDIUM")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        out.unlink(missing_ok=True)
+        raise
+    print(f"[{label}] exit={rc}")
 
 
 def bandit(target: Path, out: Path) -> None:
     run([sys.executable, "-m", "bandit", "-r", str(target), "-f", "json", "-o", str(out)],
-        f"Bandit: {target.name}")
+        f"Bandit: {target.name}", out, (0, 1))
 
 
 def pip_audit(req: Path, out: Path) -> None:
-    run([sys.executable, "-m", "pip_audit", "-r", str(req), "--format", "json", "--output", str(out)],
-        f"pip-audit: {req.name}")
+    run([sys.executable, "-m", "pip_audit", "--strict", "-r", str(req), "--format", "json", "--output", str(out)],
+        f"pip-audit: {req.name}", out, (0, 1))
 
 
 def trivy_image(image: str, out: Path) -> None:
     if shutil.which("trivy"):
-        run(["trivy", "image", "--format", "json", "--output", str(out), image], "Trivy (binary)")
+        run(["trivy", "image", "--scanners", "vuln", "--format", "json", "--output", str(out), image], "Trivy (binary)", out, (0,))
     elif shutil.which("docker"):
-        run(["docker", "run", "--rm",
-             "-v", "/var/run/docker.sock:/var/run/docker.sock",
-             "-v", f"{REPORTS}:/reports",
-             "aquasec/trivy:latest", "image", "--format", "json",
-             "--output", f"/reports/{out.name}", image], "Trivy (docker)")
+        out.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(dir=REPORTS) as tmp:
+            archive = Path(tmp) / "image.tar"
+            subprocess.run(["docker", "save", "-o", str(archive), image], cwd=ROOT, check=True)
+            run(["docker", "run", "--rm", "-v", f"{REPORTS}:/reports",
+                 "aquasec/trivy:0.77.0", "image", "--scanners", "vuln", "--format", "json",
+                 "--input", f"/reports/{archive.parent.name}/{archive.name}",
+                 "--output", f"/reports/{out.name}"], "Trivy (docker)", out, (0,))
     else:
-        print("[Trivy] SKIPPED: no trivy binary and no docker found")
+        out.unlink(missing_ok=True)
+        raise RuntimeError("Trivy requested, but neither trivy nor docker was found")
 
 
 def main(argv=None) -> int:
@@ -63,13 +78,12 @@ def main(argv=None) -> int:
     pip_audit(ROOT / "app" / "requirements.txt", REPORTS / "pip-audit-app.json")
 
     pygoat = ROOT / "target" / "pygoat"
-    if args.include_pygoat and pygoat.is_dir():
-        bandit(pygoat, REPORTS / "bandit-pygoat.json")
+    if args.include_pygoat:
         req = pygoat / "requirements.txt"
-        if req.is_file():
-            pip_audit(req, REPORTS / "pip-audit-pygoat.json")
-    elif args.include_pygoat:
-        print(f"[PyGoat] SKIPPED: {pygoat} not found - run: python scripts/clone_pygoat.py")
+        if not (pygoat / "manage.py").is_file() or not req.is_file():
+            raise RuntimeError("PyGoat checkout is incomplete; run scripts/clone_pygoat.py")
+        bandit(pygoat, REPORTS / "bandit-pygoat.json")
+        pip_audit(req, REPORTS / "pip-audit-pygoat.json")
 
     if args.fixed:
         bandit(ROOT / "examples" / "fixed_app.py", REPORTS / "bandit-fixed.json")
@@ -83,4 +97,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"SCAN ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2)
