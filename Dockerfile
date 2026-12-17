@@ -5,6 +5,9 @@ COPY app/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/app.py ./app.py
+ARG APP_VERSION=dev
+ENV APP_VERSION=$APP_VERSION
+LABEL org.opencontainers.image.revision=$APP_VERSION
 RUN useradd --create-home appuser && chown -R appuser:appuser /app
 USER appuser
 

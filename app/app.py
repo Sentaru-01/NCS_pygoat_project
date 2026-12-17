@@ -24,7 +24,7 @@ ADMIN_PASSWORD = "admin12345"
 
 @app.route("/healthz")
 def healthz():
-    return "ok"
+    return {"status": "ok", "version": os.getenv("APP_VERSION") or "dev"}
 
 
 def get_db():

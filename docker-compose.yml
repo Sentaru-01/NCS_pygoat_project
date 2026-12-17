@@ -1,6 +1,9 @@
 services:
   vulnerable-app:
-    build: .
+    build:
+      context: .
+      args:
+        APP_VERSION: ${APP_VERSION:-dev}
     image: pygoat-devsecops:local
     container_name: pygoat-vulnerable-app
     ports:

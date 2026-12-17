@@ -59,7 +59,7 @@ jobs:
       - name: Build app image
         id: build_app
         run: |
-          docker build --pull -t "pygoat-devsecops:$GITHUB_SHA" .
+          docker build --pull --build-arg APP_VERSION="$GITHUB_SHA" -t "pygoat-devsecops:$GITHUB_SHA" .
           echo "image_id=$(docker image inspect --format '{{.Id}}' "pygoat-devsecops:$GITHUB_SHA")" >> "$GITHUB_OUTPUT"
           docker save -o reports/app-image.tar "pygoat-devsecops:$GITHUB_SHA"
 

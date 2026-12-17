@@ -11,6 +11,9 @@ RUN apk add --no-cache python3 ca-certificates
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY app/app.py ./app.py
+ARG APP_VERSION=dev
+ENV APP_VERSION=$APP_VERSION
+LABEL org.opencontainers.image.revision=$APP_VERSION
 USER 65532:65532
 EXPOSE 5000
 HEALTHCHECK --interval=30s --timeout=3s CMD /opt/venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://localhost:5000/healthz', timeout=2)"
