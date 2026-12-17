@@ -148,9 +148,11 @@ jobs:
           fi
 
       - name: Reimport both targets into DefectDojo
+        shell: bash
         env:
           DOJO_URL: ${{ vars.DOJO_URL }}
           DOJO_API_TOKEN: ${{ secrets.DOJO_API_TOKEN }}
+          DOJO_PRODUCT_NAME: ${{ vars.DOJO_PRODUCT_NAME }}
           IDS_APP: ${{ vars.DOJO_TEST_IDS_APP }}
           IDS_PYGOAT: ${{ vars.DOJO_TEST_IDS_PYGOAT }}
         run: |
@@ -158,12 +160,13 @@ jobs:
             echo "::error::Configure HTTPS DOJO_URL and DOJO_API_TOKEN in the demo environment."
             exit 1
           fi
+          export DOJO_PRODUCT_NAME="${DOJO_PRODUCT_NAME:-PyGoat}"
           ids_app=(); if [ -n "$IDS_APP" ]; then ids_app=(--test-ids "$IDS_APP"); fi
           ids_pygoat=(); if [ -n "$IDS_PYGOAT" ]; then ids_pygoat=(--test-ids "$IDS_PYGOAT"); fi
           python3 scripts/upload_to_defectdojo.py --track-by-name --engagement-name demo-app "${ids_app[@]}" \
-            reports/bandit-app.json reports/pip-audit-app.json reports/trivy-image.json
+            reports/bandit-app.json reports/pip-audit-app.json reports/trivy-image.json | tee -a "$GITHUB_STEP_SUMMARY"
           python3 scripts/upload_to_defectdojo.py --track-by-name --engagement-name demo "${ids_pygoat[@]}" \
-            reports/bandit-pygoat.json reports/pip-audit-pygoat.json reports/trivy-pygoat-image.json
+            reports/bandit-pygoat.json reports/pip-audit-pygoat.json reports/trivy-pygoat-image.json | tee -a "$GITHUB_STEP_SUMMARY"
 
   publish:
     needs: [scan, track]
@@ -175,9 +178,29 @@ jobs:
         with:
           name: gated-app-image-${{ github.sha }}
 
-      - name: Verify image and publish to Docker Hub
+      - name: Verify the scanned image and its health endpoint
         env:
           EXPECTED_IMAGE_ID: ${{ needs.scan.outputs.app_image_id }}
+        run: |
+          docker load -i app-image.tar
+          source="pygoat-devsecops:$GITHUB_SHA"
+          test "$(docker image inspect --format '{{.Id}}' "$source")" = "$EXPECTED_IMAGE_ID"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$source")" = "$GITHUB_SHA"
+          export SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          container="$(docker run --network none -d -e SECRET_KEY "$source")"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..15}; do
+            if docker exec "$container" python3 -c 'import json,sys,urllib.request; body=json.load(urllib.request.urlopen("http://127.0.0.1:5000/healthz",timeout=2)); assert body == {"status":"ok","version":sys.argv[1]}' "$GITHUB_SHA" 2>/dev/null; then
+              echo "Health check passed for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::The gated image did not return the expected healthy version."
+          exit 1
+
+      - name: Publish the verified image to Docker Hub
+        env:
           DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
           DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -187,9 +210,7 @@ jobs:
             echo "::error::Configure DOCKERHUB_IMAGE (namespace/name), DOCKERHUB_USERNAME and DOCKERHUB_TOKEN."
             exit 1
           fi
-          docker load -i app-image.tar
           source="pygoat-devsecops:$GITHUB_SHA"
-          test "$(docker image inspect --format '{{.Id}}' "$source")" = "$EXPECTED_IMAGE_ID"
           target="docker.io/$DOCKERHUB_IMAGE:$GITHUB_SHA"
           trap 'docker logout docker.io >/dev/null 2>&1 || true' EXIT
           printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin

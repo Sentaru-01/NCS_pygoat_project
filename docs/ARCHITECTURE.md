@@ -1,57 +1,19 @@
 # Architecture
 
-```
-push / PR
-   │
-   ▼
-GitHub Actions (.github/workflows/security.yml)
-   ├─ Bandit ──────► reports/bandit-*.json ──────┐
-   ├─ pip-audit ───► reports/pip-audit-*.json ───┤
-   ├─ docker build ► Trivy ► reports/trivy-image.json
-   │                                   │         │
-   │                                   ▼         ▼
-   │                            DefectDojo  ◄── REST API v2 /import-scan/
-   │                            (one product: PyGoat,
-   │                             tests per scanner, dedupe by CVE/rule)
-   ▼
-security_gate.py  (CRITICAL=0, HIGH=0, MEDIUM tracked not blocking;
-                   pip-audit counted as HIGH if --pip-severity HIGH)
-   │ pass                          │ fail
-   ▼                               ▼
-deploy job (needs: scan)     build/deploy BLOCKED (exit 1)
+```mermaid
+flowchart TD
+    Git["Push or pull request"] --> Scan["GitHub Actions: build and scan both targets"]
+    Scan --> Reports["Six validated JSON reports"]
+    Reports --> Gate["Gate: training app and its image"]
+    Reports --> Track["Trusted demo branch: REST reimport"]
+    Track --> Dojo["DefectDojo: same Test IDs"]
+    Gate -->|Pass| Ship["Trusted demo branch: verify image and publish"]
+    Track -->|Success| Ship
+    Gate -->|Fail| Stop["Publication blocked"]
 ```
 
-Local equivalent: `scripts/run_scans.py` → `scripts/upload_to_defectdojo.py` →
-`scripts/security_gate.py` (all stdlib-only Python, Windows/macOS/Linux).
-
-## Components
-
-| Piece | Role | Where |
-|---|---|---|
-| `app/app.py` + `app/requirements.txt` | Deterministic vulnerable PyGoat-style target | `app/` |
-| Upstream OWASP PyGoat | Real training app, second scan target | `target/pygoat/` (cloned, git-ignored) |
-| Bandit | SAST on `app/` and PyGoat | `scripts/run_scans.py` |
-| pip-audit | SCA on both `requirements.txt` | `scripts/run_scans.py` |
-| Trivy (`aquasec/trivy-action` / image) | Container OS+language CVE scan | workflow / `--image` flag |
-| DefectDojo | Central tracking: product → engagements (CI runs) → tests (per scanner) | `docker-compose.defectdojo.yml`, `scripts/upload_to_defectdojo.py` |
-| Security gate | Thresholds → exit code → blocks deploy job | `scripts/security_gate.py` |
-| Fixes | Secure counterparts proving the lifecycle | `examples/fixed_app.py`, `app/requirements-fixed.txt` |
-
-## Decisions & assumptions
-
-- **Container scanner = Trivy**: resolves the assignment's open question (pip-audit
-  scans Python packages, not images). Trivy covers OS CVEs + language packages +
-  secrets in one JSON format DefectDojo ingests (`Trivy Scan`).
-- **DefectDojo via prebuilt images** (`registry.defectdojo.com/...-django/-nginx`)
-  instead of building from upstream source — the upstream compose needs a source
-  checkout for nginx; images-only keeps this repo self-contained. Local/demo use
-  only; change `DD_SECRET_KEY` etc. before any real deployment.
-- **Gate scope**: blocking gate on `app/` + image by default. PyGoat is
-  intentionally vulnerable, so its findings are uploaded for tracking; including
-  `reports/*-pygoat.json` in the gate step is a one-line change.
-- **pip-audit severity**: pip-audit assigns none; DefectDojo's parser uses Medium.
-  Our gate exposes `--pip-severity` so SCA can block like HIGH when required.
-- **Upload is best-effort in CI** (`|| true`, skipped unless repo vars/secrets set):
-  the gate must not depend on a dashboard being reachable, and forks shouldn't fail.
-- **No Docker Hub push** is configured; add a registry login step after the gate
-  in `deploy` if a public image link is required for submission.
+- **Targets.** The pipeline runs Bandit on Python source, pip-audit against Python dependency metadata and Trivy against the saved image archives. The upstream commit and scanner versions are pinned. The workflow records the Trivy database metadata with the reports.
+- **Tracking.** One DefectDojo product has two engagements. `demo` is upstream, `demo-app` is the synthetic target. Stable titles give each scanner one Test per target. Reimport closes findings absent from the newer report within that Test. The workflow supplies build, branch and commit metadata.
+- **Gate.** The policy allows zero CRITICAL and zero HIGH entries in the training app scope. pip-audit results count as HIGH for the gate. MEDIUM, LOW and UNKNOWN remain visible for triage. Upstream PyGoat provides tracking evidence independently of the synthetic gate.
+- **Release.** On a push to `demo`, a passing gate saves the scanned image. The publishing job loads that exact artifact, verifies the Docker image ID and OCI revision, and smoke-tests the image in an isolated container. Its health endpoint must return the run's source SHA. The image is tagged with that SHA on Docker Hub, and the registry digest is captured in the run summary.
+- **Trust boundaries.** PRs can run the scan job without deployment secrets. DefectDojo and Docker Hub credentials are limited to jobs using the protected `demo` environment. Dojo uses verified HTTPS from the hosted runner. The local Compose endpoints bind to loopback. The intentionally vulnerable baseline remains a training target.

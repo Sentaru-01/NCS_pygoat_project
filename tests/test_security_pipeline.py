@@ -115,17 +115,25 @@ class UploadHelpersTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             bandit = write_report(Path(d), "bandit-app.json", BANDIT_ONE_HIGH)
             with patch.object(upload_to_defectdojo, "build_multipart", return_value=(b"report", "application/test")) as build:
-                with patch.object(upload_to_defectdojo.urllib.request, "urlopen") as post:
+                with patch.object(upload_to_defectdojo, "open_import_request") as post:
                     post.return_value.__enter__.return_value.read.return_value = b'{"test": 17}'
                     rc, test_id = upload_to_defectdojo.upload(
                         "http://localhost:8080", "test-token", bandit, "Bandit Scan",
                         "PyGoat", "demo-app", track_by_name=True,
+                        metadata={"commit_hash": "source-sha", "build_id": "42", "branch_tag": "demo"},
                     )
             self.assertEqual((rc, test_id), (0, 17))
             self.assertTrue(post.call_args.args[0].full_url.endswith("/api/v2/reimport-scan/"))
             fields = build.call_args.args[0]
             self.assertEqual(fields["test_title"], "app - Bandit Scan")
             self.assertEqual(fields["close_old_findings"], "true")
+        self.assertEqual(fields["commit_hash"], "source-sha")
+        self.assertEqual(fields["branch_tag"], "demo")
+        self.assertEqual(fields["build_id"], "42")
+
+    def test_import_redirect_does_not_forward_token(self):
+        handler = upload_to_defectdojo.RejectRedirects()
+        self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://other.invalid"))
 
     def test_state_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,67 +1,46 @@
 # Automated Vulnerability Scanning and Tracking for PyGoat
 
-Network and Cyber Security project (DevSecOps): **Bandit** (SAST) + **pip-audit** (SCA)
-+ **Trivy** (container scan) → **DefectDojo** (tracking, REST API) → **security gate**
-in GitHub Actions, on Docker Compose.
+This Network and Cyber Security project scans pinned upstream OWASP PyGoat and a deliberately vulnerable Flask training app. GitHub Actions runs Bandit, pip-audit and Trivy. DefectDojo tracks the results by target and scanner.
 
-Targets: upstream OWASP PyGoat (`adeyosemanputra/pygoat`, cloned into `target/pygoat/`)
-and a small deterministic vulnerable app in [`app/`](app/app.py) whose every flaw is
-catalogued in [docs/EXPECTED_FINDINGS.md](docs/EXPECTED_FINDINGS.md).
+## Run locally
 
-## Quick start
+Requires Git, Python 3.12 and Docker with the Compose plugin. The training app is bound to loopback in Compose.
 
 ```bash
-pip install bandit pip-audit
-python scripts/clone_pygoat.py                 # target/pygoat (git-ignored)
-python scripts/run_scans.py --include-pygoat --fixed
-python scripts/security_gate.py reports/bandit-app.json reports/pip-audit-app.json --pip-severity HIGH  # expect FAIL
-python scripts/security_gate.py reports/bandit-fixed.json reports/pip-audit-fixed.json --pip-severity HIGH # expect PASS
-python -m unittest discover -s tests -v
-
+python -m pip install bandit==1.9.4 pip-audit==2.10.1
+python scripts/clone_pygoat.py
 docker build -t pygoat-devsecops:local .
-docker run -p 5000:5000 pygoat-devsecops:local   # intentionally vulnerable TRAINING app
+python scripts/run_scans.py --include-pygoat --image pygoat-devsecops:local
+python -m unittest discover -s tests -v
+docker compose -f docker-compose.defectdojo.yml up -d
+```
 
-docker compose -f docker-compose.defectdojo.yml up -d   # http://localhost:8080
-python scripts/upload_to_defectdojo.py --dry-run reports/bandit-app.json reports/pip-audit-app.json
-DEFECTDOJO_API_KEY=<key from DefectDojo profile> python scripts/upload_to_defectdojo.py \
+Set `DOJO_URL` and `DOJO_API_TOKEN` in the shell. Upload the training app reports to the same named Tests for each revision.
+
+```bash
+python scripts/upload_to_defectdojo.py --track-by-name --engagement-name demo-app \
+  reports/bandit-app.json reports/pip-audit-app.json reports/trivy-image.json
+python scripts/security_gate.py --pip-severity HIGH \
   reports/bandit-app.json reports/pip-audit-app.json reports/trivy-image.json
 ```
 
-## Pipeline (GitHub Actions)
+Use the [lifecycle runbook](docs/LIFECYCLE.md) for all six reports and the order of the two demo commits. The app's `/healthz` returns JSON with `status` and `version`. GitHub Actions sets the version to the commit SHA. A local image can receive the same value as the `APP_VERSION` build argument.
 
-[`.github/workflows/security.yml`](.github/workflows/security.yml) runs on push/PR touching
-code, `Dockerfile`, compose or itself: Bandit + pip-audit on the app **and** PyGoat →
-unit tests → Docker build → Trivy image scan → artifact upload → DefectDojo import
-ONLY if `vars.DEFECTDOJO_URL` + `secrets.DEFECTDOJO_API_KEY` are set → security gate
-(`CRITICAL=0, HIGH=0, MEDIUM<=10`; pip-audit findings counted as HIGH via
-`--pip-severity HIGH`). The `deploy` job `needs: scan`, so a failed gate blocks it.
+## Evidence
 
-## Results of the recorded local run (2026-12-15)
+| Check | Result |
+|---|---|
+| Baseline on GitHub Actions | All six reports produced. The training app scope had 3 CRITICAL and 193 HIGH entries, so the gate failed. |
+| Remediated revision on GitHub Actions | 0 CRITICAL and 0 HIGH. The gate passed with 1 MEDIUM and 3 LOW. |
+| Local DefectDojo replay of the GitHub JSON | The same three Tests show Bandit 20 → 4, pip-audit 85 → 0 and Trivy 483 → 0 active findings. DefectDojo retained 20, 85 and 483 mitigated findings. |
 
-| Target | Tool | Findings |
-|---|---|---|
-| `app/` | Bandit | 20 (6 HIGH, 5 MEDIUM, 9 LOW) — see EXPECTED_FINDINGS |
-| `app/requirements.txt` | pip-audit | 85 vuln entries / 48 unique IDs in 8 packages |
-| PyGoat (upstream) | Bandit | 130 (23 HIGH, 32 MEDIUM, 75 LOW) |
-| PyGoat `requirements.txt` | pip-audit | 343 entries / 232 unique IDs in 16 packages |
-| `pygoat-devsecops:local` image | Trivy | 451 (3 CRITICAL, 102 HIGH, 195 MEDIUM, 135 LOW, 16 UNKNOWN) |
-| `examples/fixed_app.py` + `requirements-fixed.txt` | Bandit + pip-audit | 4 residual LOW/MEDIUM, **0** pip-audit vulns → gate PASSES |
+[Baseline run](https://github.com/Sentaru-01/NCS_pygoat_project/actions/runs/49568469632) · [Remediated run](https://github.com/Sentaru-01/NCS_pygoat_project/actions/runs/49568669018) · [Acceptance checks and remaining evidence](docs/DEMO_TESTS.md)
 
-Numbers depend on the advisory DB date and alias deduplication (pip-audit lists the
-same CVE under GHSA/CVE/PYSEC aliases); unique-ID counts are given alongside.
+## Architecture and analysis
 
-**Verified end-to-end locally (2026-12-15):** DefectDojo imported all three reports
-(556 findings = 20+85+451). Re-importing the fixed Bandit/pip-audit reports into the
-same engagement closed exactly the 105 removed findings (455 active = 451 Trivy +
-4 residuals) — see [docs/LIFECYCLE.md](docs/LIFECYCLE.md) §5.
+- [Workflow and security decisions](docs/ARCHITECTURE.md)
+- [Planted flaws and scanner coverage](docs/EXPECTED_FINDINGS.md)
+- [Noise, missed findings and comparison](docs/ANALYSIS.md)
+- [Deploying the demo environment and replaying the lifecycle](docs/LIFECYCLE.md)
 
-## Docs
-
-- [docs/EXPECTED_FINDINGS.md](docs/EXPECTED_FINDINGS.md) — every planted flaw, expected tool/severity, detected?
-- [docs/ANALYSIS.md](docs/ANALYSIS.md) — false positives, false negatives, tool comparison, limitations
-- [docs/LIFECYCLE.md](docs/LIFECYCLE.md) — detect → report → fix → rescan → verify closed, with commands
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, data flow, thresholds, assumptions
-- [docs/DEMO_TESTS.md](docs/DEMO_TESTS.md) — teammate checklist (steps 1–8) execution results, failure tests, what remains on GitHub side
-
-> ⚠️ `app/app.py` is **intentionally vulnerable training code** (debug on, secrets in
-> source, `eval`, shell injection). Never deploy it outside an isolated training network.
+- [Project report draft and submission evidence](docs/PROJECT_REPORT.md)

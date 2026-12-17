@@ -9,8 +9,10 @@
 | FP-2: B603/B607 on constant-argv diagnostic (app.py:140) | `shell=False`, fixed `["echo", name]`, timeout set | Same subprocess-hardening pattern as the fix in `examples/fixed_app.py` |
 | B104 `0.0.0.0` bind (MEDIUM) | Behind Docker port publishing on a training host; still wrong for a public deploy | Bind `127.0.0.1` or rely on container network policy; documented residual in the fixed example |
 
-Net: 3 of 20 Bandit findings on `app/` are import-level noise; 2 are deliberate
-FP candidates. Effective true-positive rate ≈ 15/20 before triage.
+The baseline has 20 Bandit records. Three flag imports and two examples
+illustrate candidate false positives in context. The constant-argument example
+can produce two separate rule records. These observations are qualitative
+triage and do not establish precision or recall.
 
 ## False negatives (what the tools missed)
 
@@ -28,19 +30,20 @@ rules) would be needed for — noted as future work, not hidden.
 | | Bandit (SAST) | pip-audit (SCA) | Trivy (container) |
 |---|---|---|---|
 | Input | Python source (`app/`, PyGoat tree) | `requirements.txt` / environment | Built Docker image (OS + language pkgs) |
-| Finds | Dangerous APIs & patterns (eval, shell=True, pickle, weak crypto, hardcoded secrets, debug mode) | Known CVEs in pinned Python packages | CVEs in OS packages **and** Python packages inside the image; secret scanning |
+| Finds | Dangerous APIs & patterns (eval, shell=True, pickle, weak crypto, hardcoded secrets, debug mode) | Known CVEs in pinned Python packages | Known vulnerabilities in OS and language packages inside the built image |
 | Severity | HIGH/MEDIUM/LOW per rule | **none** (DefectDojo parser → Medium) | CRITICAL/HIGH/MEDIUM/LOW/UNKNOWN per vendor |
-| app findings | 20 | 85 entries / 48 unique IDs / 8 pkgs | 451 on the image (incl. OS) |
+| app findings | 20 | 85 entries / 48 unique IDs / 8 pkgs | 483 on the GitHub Actions image (428 OS and 55 Python) |
 | Blind spots | XSS, open redirect, authz logic, argument injection | Code flaws; runtime-only reachability | Source patterns; double-counts SCA CVEs |
-| Overlap | — | Subset of Trivy's image findings | Superset of pip-audit for the built image |
+| Overlap | — | 81 of 85 rows match a Trivy package/advisory or alias | Includes separate OS coverage |
 
-Key insight for the report: **the three tools are complements, not substitutes.**
-Zero overlap between Bandit and pip-audit on `app/` (code vs dependencies), while
-Trivy re-reports pip-audit's CVEs from inside the image — summing all three into one
-gate number (91 HIGH for app+deps alone) double-counts. The gate therefore fails on
-**any** tool exceeding its threshold, and DefectDojo deduplicates by CVE/tool ID on
-the single dashboard. Counting caveat: pip-audit/Trivy counts inflate via
-CVE↔GHSA↔PYSEC aliases (85 entries = 48 unique IDs on our app).
+Matching took place on the baseline artifacts by lowercased package name and
+advisory ID, including pip-audit aliases. 81 of 85 pip-audit rows match a Trivy
+language finding. The four unmatched rows remain unclassified by this join.
+Counts vary with the two advisory databases, package metadata and aliases.
+The gate uses report severity entries and the configured thresholds. It does
+not interpret that count as the number of unique vulnerabilities.
+
+[Baseline reports](https://github.com/Sentaru-01/NCS_pygoat_project/actions/runs/49568469632)
 
 ## Difficulties encountered (real, from the build)
 
@@ -56,5 +59,4 @@ CVE↔GHSA↔PYSEC aliases (85 entries = 48 unique IDs on our app).
 6. DefectDojo auto-create needs `product_type_name` in the import payload, otherwise
    HTTP 400 ("Product … does not exist and no product_type_name provided") — now sent
    by `upload_to_defectdojo.py` (`DEFECTDOJO_PRODUCT_TYPE_NAME`, default `Security Scans`).
-   Verified end-to-end locally: 556 findings imported (20+85+451), and re-importing the
-   fixed reports closed exactly the 105 removed findings (see LIFECYCLE.md §5).
+   The later replay verified closure for all three reports in the same Tests. See [acceptance checks](DEMO_TESTS.md).
