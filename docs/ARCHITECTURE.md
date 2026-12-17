@@ -1,35 +1,21 @@
 # Architecture
 
-The workflow scans two targets: upstream PyGoat and the training app. After it uploads six validated reports, the security gate and DefectDojo import take separate paths.
+GitHub Actions builds the upstream PyGoat and training app images and runs Bandit, pip-audit and Trivy for both targets. The two paths below start when all six reports have been validated and uploaded.
 
 ```mermaid
-flowchart TD
-    Start["Push to main or demo, pull request, or manual run"]
-    Start --> Scan["Scan both targets with Bandit, pip-audit and Trivy"]
-    Scan --> Reports["Six validated JSON reports"]
-
-    subgraph GatePath["1. Decide whether the training image can ship"]
-        Gate{"Training app and image<br/>meet the severity thresholds?"}
-        Gate -->|Pass| Smoke["Smoke-test the scanned image"]
-        Gate -->|Fail| ScanFailed["Scan job fails"]
-        Smoke -->|Fail| ScanFailed
-    end
-
-    subgraph TrackingPath["2. Track findings for both targets"]
-        Demo{"Push to demo or manual run<br/>on demo with import enabled?"}
-        Demo -->|Yes| Import["Reimport all six reports into the same Tests"]
-        Demo -->|No| Skip["Import skipped"]
-        Import -->|Fail| TrackFailed["Track job fails"]
-    end
-
-    Reports -->|"Training app reports"| Gate
-    Reports -->|"All six reports"| Demo
-    Smoke -->|Pass| Release["Publish only on a push to demo<br/>Both scan and track must succeed"]
-    Import -->|Success| Release
-    Release --> Hub["Docker Hub: publish the verified image"]
+flowchart LR
+    Reports["Six validated<br/>JSON reports"]
+    Reports -->|"Training app only"| Gate{"Security gate<br/>for the training app"}
+    Gate -->|Pass| Smoke["Smoke-test<br/>the scanned image"]
+    Gate -->|Fail| Block["Block publication"]
+    Reports -->|"Both targets"| Demo{"DefectDojo import<br/>enabled for this run?"}
+    Demo -->|Yes| Import["Reimport into<br/>the same Tests"]
+    Demo -->|No| Skip["Skip import"]
+    Smoke -->|Success| Publish["Publish to Docker Hub<br/>Only on a push to demo<br/>Both jobs must succeed"]
+    Import -->|Success| Publish
 ```
 
-A failed gate blocks publication. On an eligible `demo` run, DefectDojo can still receive the reports so reviewers can see what failed the gate. A passing gate on `main` or on a pull request verifies the image without publishing it.
+DefectDojo import runs on a push to `demo` or a manual run on `demo` with import enabled. It can still receive reports after a failed gate. Publication requires a push to `demo`, a passing gate and smoke test, and a successful import. Failure or skip in either path prevents publication.
 
 - **Targets.** The pipeline runs Bandit on Python source, pip-audit against Python dependency metadata and Trivy against the saved image archives. The upstream commit and scanner versions are pinned. The workflow records the Trivy database metadata with the reports.
 - **Tracking.** One DefectDojo product has two engagements. `demo` is upstream, `demo-app` is the synthetic target. Stable titles give each scanner one Test per target. Reimport closes findings absent from the newer report within that Test. The workflow supplies build, branch and commit metadata.
