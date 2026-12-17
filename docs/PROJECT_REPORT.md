@@ -12,7 +12,7 @@ We built a pipeline to compare complementary vulnerability scanners, centralize 
 
 GitHub Actions runs Bandit over both source trees, uses pip-audit to inspect Python dependencies and scans the two built image archives with Trivy. Docker Compose provides the local DefectDojo environment. The reports are validated, archived with scanner versions and sent through DefectDojo REST. Its `demo` and `demo-app` engagements keep upstream results and the controlled experiment distinct. Reimport into stable Tests preserves their history.
 
-The release gate allows zero CRITICAL and zero HIGH results in the synthetic app scope. The policy treats pip-audit advisory entries as HIGH. MEDIUM, LOW and UNKNOWN results remain available for triage. The pipeline uses a protected `demo` environment for imports and publication. After a successful gate, the release job verifies the saved scanned image and its versioned health endpoint before an authorized registry push. [Architecture](ARCHITECTURE.md) · [Workflow](../.github/workflows/security.yml)
+The release gate allows zero CRITICAL and zero HIGH results in the synthetic app scope. The policy treats pip-audit advisory entries as HIGH. MEDIUM, LOW and UNKNOWN results remain available for triage. The pipeline uses a protected `demo` environment for imports and publication. After a successful gate, the workflow smoke-tests the scanned image and its versioned health endpoint. The release job verifies the artifact identity before an authorized registry push. [Architecture](ARCHITECTURE.md) · [Workflow](../.github/workflows/security.yml)
 
 ## 3. Development and PoC results
 
