@@ -1,16 +1,35 @@
 # Architecture
 
+The workflow scans two targets: upstream PyGoat and the training app. After it uploads six validated reports, the security gate and DefectDojo import take separate paths.
+
 ```mermaid
 flowchart TD
-    Git["Push or pull request"] --> Scan["GitHub Actions: build and scan both targets"]
+    Start["Push to main or demo, pull request, or manual run"]
+    Start --> Scan["Scan both targets with Bandit, pip-audit and Trivy"]
     Scan --> Reports["Six validated JSON reports"]
-    Reports --> Gate["Gate: training app and its image"]
-    Reports --> Track["Trusted demo branch: REST reimport"]
-    Track --> Dojo["DefectDojo: same Test IDs"]
-    Gate -->|Pass| Ship["Trusted demo branch: verify image and publish"]
-    Track -->|Success| Ship
-    Gate -->|Fail| Stop["Publication blocked"]
+
+    subgraph GatePath["1. Decide whether the training image can ship"]
+        Gate{"Training app and image<br/>meet the severity thresholds?"}
+        Gate -->|Pass| Smoke["Smoke-test the scanned image"]
+        Gate -->|Fail| ScanFailed["Scan job fails"]
+        Smoke -->|Fail| ScanFailed
+    end
+
+    subgraph TrackingPath["2. Track findings for both targets"]
+        Demo{"Push to demo or manual run<br/>on demo with import enabled?"}
+        Demo -->|Yes| Import["Reimport all six reports into the same Tests"]
+        Demo -->|No| Skip["Import skipped"]
+        Import -->|Fail| TrackFailed["Track job fails"]
+    end
+
+    Reports -->|"Training app reports"| Gate
+    Reports -->|"All six reports"| Demo
+    Smoke -->|Pass| Release["Publish only on a push to demo<br/>Both scan and track must succeed"]
+    Import -->|Success| Release
+    Release --> Hub["Docker Hub: publish the verified image"]
 ```
+
+A failed gate blocks publication. On an eligible `demo` run, DefectDojo can still receive the reports so reviewers can see what failed the gate. A passing gate on `main` or on a pull request verifies the image without publishing it.
 
 - **Targets.** The pipeline runs Bandit on Python source, pip-audit against Python dependency metadata and Trivy against the saved image archives. The upstream commit and scanner versions are pinned. The workflow records the Trivy database metadata with the reports.
 - **Tracking.** One DefectDojo product has two engagements. `demo` is upstream, `demo-app` is the synthetic target. Stable titles give each scanner one Test per target. Reimport closes findings absent from the newer report within that Test. The workflow supplies build, branch and commit metadata.
