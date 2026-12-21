@@ -1,4 +1,5 @@
 """Unit tests for the security gate and DefectDojo upload helpers (stdlib only)."""
+import hashlib
 import json
 import sys
 import tempfile
@@ -134,6 +135,31 @@ class UploadHelpersTest(unittest.TestCase):
     def test_import_redirect_does_not_forward_token(self):
         handler = upload_to_defectdojo.RejectRedirects()
         self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://other.invalid"))
+
+    def test_artifact_gateway_sends_report_digest_and_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            report = write_report(Path(d), "bandit-app.json", BANDIT_ONE_HIGH)
+            with (
+                patch.dict("os.environ", {"DOJO_ARTIFACT_GATEWAY": "true", "GITHUB_REPOSITORY": "owner/repo"}),
+                patch.object(upload_to_defectdojo, "open_import_request") as post,
+            ):
+                post.return_value.__enter__.return_value.read.return_value = b'{"test": 17}'
+                result = upload_to_defectdojo.upload(
+                    "https://dojo.local", "test-token", report, "Bandit Scan", "PyGoat", "demo", test_id=17,
+                    metadata={"commit_hash": "source-sha", "build_id": "42", "branch_tag": "demo"},
+                )
+            request = post.call_args.args[0]
+            self.assertEqual(json.loads(request.data), {
+                "repository": "owner/repo",
+                "filename": report.name,
+                "sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+                "fields": {
+                    "scan_type": "Bandit Scan", "test": "17", "close_old_findings": "true",
+                    "commit_hash": "source-sha", "build_id": "42", "branch_tag": "demo",
+                },
+            })
+        self.assertEqual(result, (0, 17))
+        self.assertEqual(request.get_header("Content-type"), "application/json")
 
     def test_state_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:
