@@ -1,13 +1,15 @@
 # Use with the remediated app/app.py and app/requirements.txt.
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS builder
-RUN apk add --no-cache python3 py3-pip
+RUN apk add --no-cache python3 py3-pip \
+    'busybox>=1.38.0-r12' 'busybox-binsh>=1.38.0-r12' 'ssl_client>=1.38.0-r12'
 COPY app/requirements.txt /tmp/requirements.txt
 RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements.txt \
     && /opt/venv/bin/python -m pip uninstall -y pip
 
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
-RUN apk add --no-cache python3 ca-certificates
+RUN apk add --no-cache python3 ca-certificates \
+    'busybox>=1.38.0-r12' 'busybox-binsh>=1.38.0-r12' 'ssl_client>=1.38.0-r12'
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY app/app.py ./app.py
